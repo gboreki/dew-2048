@@ -56,9 +56,9 @@ const BOARD_PX = 440;
 const PADDING = 17;
 const CELL = 94;
 const GAP = 10;
-const DROP_R = 39.5;
-const DRAG_DEADZONE_PX = 6;
-const DRAG_COMMIT_PX = 54;
+const BASE_R = 32.5; // Core radius; orbiting organic lobes bring total visual radius to ~39px
+const DRAG_DEADZONE_PX = 5;
+const DRAG_COMMIT_PX = 76; // Generous travel so Stage 1 (pseudopods) and Stage 2 (hourglass) are both easy to feel & see
 
 function cellCenter(row: number, col: number) {
   return {
@@ -92,6 +92,7 @@ interface ActiveMerge {
   startTime: number;
   slideDuration: number;
   wobbleDuration: number;
+  fromDrag: boolean;
 }
 
 interface ActiveSpawn {
@@ -145,13 +146,11 @@ interface DragPreviewState {
   direction: Direction | null;
   /** 0..1.18 continuous pull progress */
   progress: number;
-  /** Cached deterministic move prediction for current direction */
   predicted: {
     changed: boolean;
     movements: TileMovementData[];
     merges: TileMergeData[];
   } | null;
-  /** Smooth spring snap-back when user releases before commit threshold */
   releasing: boolean;
   releaseStartTime: number;
   releaseFromProgress: number;
@@ -166,8 +165,8 @@ function easeOutQuad(t: number) {
   return 1 - (1 - t) * (1 - t);
 }
 
-function easeInOutQuart(t: number) {
-  return t < 0.5 ? 8 * t * t * t * t : 1 - Math.pow(-2 * t + 2, 4) / 2;
+function easeInOutCubic(t: number) {
+  return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
 }
 
 function clamp01(v: number) {
@@ -192,65 +191,113 @@ function dirVector(dir: Direction) {
 }
 
 /**
- * Render an organic rounded-droplet superellipse path with optional ferromagnetic
- * directional pull (creating a magnetic protruding tip pointing toward a merge partner).
+ * Append a multi-lobe organic living watercolor droplet inside a filtered `<g>` group.
+ * Because the parent `<g>` uses `#dew-lava-filter` (Gaussian blur + alpha threshold +
+ * unified eroded watercolor rim + unified specular crescent), these overlapping soft circles
+ * melt into a single genuinely asymmetrical, breathing amoeba/dewdrop silhouette!
  */
-function buildOrganicBlobPath(
+function appendOrganicDropletBody(
+  parent: SVGGElement,
+  svgNS: string,
   cx: number,
   cy: number,
-  rx: number,
-  ry: number,
-  phase: number,
-  organicAmp: number,
-  pullAngle?: number,
-  pullStrength = 0
-): string {
-  const pts = 20;
-  const coords: { x: number; y: number }[] = [];
-  for (let i = 0; i < pts; i++) {
-    const theta = (i / pts) * Math.PI * 2;
-    const harmonic =
-      1 +
-      organicAmp * 0.56 * Math.sin(theta * 3 + phase) +
-      organicAmp * 0.44 * Math.cos(theta * 2 - phase * 1.3);
+  scaleX: number,
+  scaleY: number,
+  seed: number,
+  now: number,
+  fill: string,
+  wobbleBoost = 1
+) {
+  // Core liquid mass
+  const core = document.createElementNS(svgNS, 'ellipse');
+  core.setAttribute('cx', cx.toFixed(2));
+  core.setAttribute('cy', cy.toFixed(2));
+  core.setAttribute('rx', (BASE_R * scaleX).toFixed(2));
+  core.setAttribute('ry', (BASE_R * scaleY).toFixed(2));
+  core.setAttribute('fill', fill);
+  parent.appendChild(core);
 
-    // Ferromagnetic lobe protrusion facing the merge twin!
-    let magneticBoost = 1;
-    if (pullAngle !== undefined && pullStrength > 0.01) {
-      const cosDelta = Math.cos(theta - pullAngle);
-      if (cosDelta > 0) {
-        // Sharp cosine^4 spike/nose reaching toward the partner droplet
-        magneticBoost += pullStrength * Math.pow(cosDelta, 3.6);
-      } else {
-        // Subtle volume conservation pinch on the far side
-        magneticBoost -= pullStrength * 0.14 * Math.pow(-cosDelta, 2);
-      }
-    }
+  // 3 gently drifting asymmetrical lobes so every droplet feels like real resting fluid,
+  // never a sterile geometric circle or rigid square
+  const t = now * 0.0011;
+  for (let i = 0; i < 3; i++) {
+    const baseAng = seed * 2.13 + (i * Math.PI * 2) / 3;
+    const ang = baseAng + Math.sin(t * (0.8 + i * 0.27) + seed + i * 1.7) * 0.42;
+    const dist =
+      (12.2 + 3.4 * Math.sin(t * (1.05 + i * 0.2) + seed * 1.9 + i * 2.4)) * wobbleBoost;
+    const lobeR = 17.5 + 2.4 * Math.cos(t * 0.9 + seed + i * 1.3);
 
-    const cosT = Math.cos(theta);
-    const sinT = Math.sin(theta);
-    const signX = cosT < 0 ? -1 : 1;
-    const signY = sinT < 0 ? -1 : 1;
-    const px = cx + signX * Math.pow(Math.abs(cosT), 0.85) * rx * harmonic * magneticBoost;
-    const py = cy + signY * Math.pow(Math.abs(sinT), 0.85) * ry * harmonic * magneticBoost;
-    coords.push({ x: px, y: py });
+    const lx = cx + Math.cos(ang) * dist * scaleX;
+    const ly = cy + Math.sin(ang) * dist * scaleY;
+
+    const lobe = document.createElementNS(svgNS, 'circle');
+    lobe.setAttribute('cx', lx.toFixed(2));
+    lobe.setAttribute('cy', ly.toFixed(2));
+    lobe.setAttribute('r', (lobeR * Math.min(scaleX, scaleY)).toFixed(2));
+    lobe.setAttribute('fill', fill);
+    parent.appendChild(lobe);
   }
+}
 
-  let d = '';
-  for (let i = 0; i < pts; i++) {
-    const p0 = coords[(i - 1 + pts) % pts];
-    const p1 = coords[i];
-    const p2 = coords[(i + 1) % pts];
-    const mx1 = (p0.x + p1.x) / 2;
-    const my1 = (p0.y + p1.y) / 2;
-    const mx2 = (p1.x + p2.x) / 2;
-    const my2 = (p1.y + p2.y) / 2;
-    if (i === 0) {
-      d += `M ${mx1.toFixed(2)} ${my1.toFixed(2)} `;
-    }
-    d += `Q ${p1.x.toFixed(2)} ${p1.y.toFixed(2)} ${mx2.toFixed(2)} ${my2.toFixed(2)} `;
-  }
-  return d + 'Z';
+/**
+ * Append a pronounced, chunky rounded pseudopod / ferrofluid tongue reaching out
+ * from (cx, cy) along unit vector (ux, uy).
+ * Produces the exact pear/mushroom reaching silhouette (Stage 1) and naturally snaps
+ * into a cinched concave hourglass waist when two opposing pseudopods meet (Stage 2)!
+ */
+function appendPseudopod(
+  parent: SVGGElement,
+  svgNS: string,
+  cx: number,
+  cy: number,
+  ux: number,
+  uy: number,
+  reachDist: number,
+  tipRadius: number,
+  stemRadius: number,
+  fill: string
+) {
+  if (reachDist <= 2 || tipRadius <= 2) return;
+
+  // Slightly pinched stem connecting main droplet body to the bulbous reaching tip
+  const stem = document.createElementNS(svgNS, 'circle');
+  stem.setAttribute('cx', (cx + ux * reachDist * 0.56).toFixed(2));
+  stem.setAttribute('cy', (cy + uy * reachDist * 0.56).toFixed(2));
+  stem.setAttribute('r', stemRadius.toFixed(2));
+  stem.setAttribute('fill', fill);
+  parent.appendChild(stem);
+
+  // Chunky rounded pseudopod tip reaching across the gap toward the twin droplet
+  const tip = document.createElementNS(svgNS, 'circle');
+  tip.setAttribute('cx', (cx + ux * reachDist).toFixed(2));
+  tip.setAttribute('cy', (cy + uy * reachDist).toFixed(2));
+  tip.setAttribute('r', tipRadius.toFixed(2));
+  tip.setAttribute('fill', fill);
+  parent.appendChild(tip);
+}
+
+function appendCrispNumeral(
+  overlayRoot: SVGGElement,
+  svgNS: string,
+  x: number,
+  y: number,
+  value: number,
+  alpha: number,
+  scale = 1
+) {
+  if (alpha <= 0.02) return;
+  const pig = getPigment(value);
+  const txt = document.createElementNS(svgNS, 'text');
+  txt.setAttribute('x', x.toFixed(2));
+  txt.setAttribute('y', (y + 1).toFixed(2));
+  txt.setAttribute('text-anchor', 'middle');
+  txt.setAttribute('dominant-baseline', 'central');
+  txt.setAttribute('fill', pig.ink);
+  txt.setAttribute('opacity', clamp01(alpha).toFixed(2));
+  txt.setAttribute('class', 'dew-numeral');
+  txt.setAttribute('font-size', (getNumeralFontSize(value) * scale).toFixed(1));
+  txt.textContent = String(value);
+  overlayRoot.appendChild(txt);
 }
 
 export const DewBoard: React.FC<DewBoardProps> = ({
@@ -277,8 +324,6 @@ export const DewBoard: React.FC<DewBoardProps> = ({
   const popsRef = useRef<ScorePop[]>([]);
   const popIdRef = useRef(1);
 
-  // Live rendered positions of every tile ID, used so committed drags continue
-  // seamlessly from their pulled/reaching positions with zero jump-back!
   const lastRenderedPosRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const pendingDragStartPositionsRef = useRef<Map<number, { x: number; y: number }> | null>(null);
 
@@ -294,13 +339,13 @@ export const DewBoard: React.FC<DewBoardProps> = ({
     releasing: false,
     releaseStartTime: 0,
     releaseFromProgress: 0,
-    releaseDuration: 210,
+    releaseDuration: 230,
   });
 
   const lastMoveSeqRef = useRef(0);
   const lastSpawnSeqRef = useRef(0);
 
-  // Ingest committed move packet into spring/metaball physics queues
+  // Ingest committed move packet into liquid coalescence physics
   useEffect(() => {
     if (!movePacket || movePacket.seq === lastMoveSeqRef.current) return;
     lastMoveSeqRef.current = movePacket.seq;
@@ -314,7 +359,6 @@ export const DewBoard: React.FC<DewBoardProps> = ({
       moveById.set(m.id, m);
     }
 
-    // Track non-merged slides (continuing from dragged position if committed via drag!)
     for (const m of movePacket.movements) {
       if (m.absorbedIntoId !== null) continue;
       const cellFrom = cellCenter(m.fromRow, m.fromCol);
@@ -332,7 +376,7 @@ export const DewBoard: React.FC<DewBoardProps> = ({
           toX: to.x,
           toY: to.y,
           startTime: now,
-          duration: dragStarts ? Math.max(115, 130 + pixelDist * 0.22) : 155 + dist * 20,
+          duration: dragStarts ? Math.max(125, 135 + pixelDist * 0.24) : 175 + dist * 20,
           absorbedIntoId: null,
           distanceCells: Math.max(1, dist),
         });
@@ -344,12 +388,11 @@ export const DewBoard: React.FC<DewBoardProps> = ({
           y2: to.y,
           color: pig.bleed,
           startTime: now,
-          duration: 280,
+          duration: 300,
         });
       }
     }
 
-    // Track organic liquid merges (continuing seamlessly from stretched ferromagnetic positions!)
     for (const merge of movePacket.merges) {
       const mA = moveById.get(merge.sourceIds[0]);
       const mB = moveById.get(merge.sourceIds[1]);
@@ -362,9 +405,10 @@ export const DewBoard: React.FC<DewBoardProps> = ({
       const distA = Math.hypot(dest.x - srcA.x, dest.y - srcA.y);
       const distB = Math.hypot(dest.x - srcB.x, dest.y - srcB.y);
       const maxPx = Math.max(distA, distB);
+      // Give keyboard merges enough beat time to show the reaching pseudopod + pinched hourglass snap
       const slideDuration = dragStarts
-        ? clamp(105 + maxPx * 0.38, 110, 195)
-        : 165 + Math.round(maxPx / 104) * 18;
+        ? clamp(130 + maxPx * 0.42, 135, 220)
+        : clamp(210 + maxPx * 0.28, 220, 300);
 
       mergesRef.current.set(merge.id, {
         id: merge.id,
@@ -377,7 +421,8 @@ export const DewBoard: React.FC<DewBoardProps> = ({
         axis: merge.axis,
         startTime: now,
         slideDuration,
-        wobbleDuration: 420,
+        wobbleDuration: 460,
+        fromDrag: Boolean(dragStarts),
       });
 
       const targetPig = getPigment(merge.toValue);
@@ -393,9 +438,9 @@ export const DewBoard: React.FC<DewBoardProps> = ({
         y: dest.y,
         color: targetPig.bleed,
         edgeColor: targetPig.edge,
-        maxRadius: merge.toValue >= 128 ? 72 : 58,
-        startTime: now + slideDuration * 0.52,
-        duration: 920,
+        maxRadius: merge.toValue >= 128 ? 76 : 62,
+        startTime: now + slideDuration * 0.62,
+        duration: 960,
         seed: merge.id * 13.7,
         flecks,
       });
@@ -404,11 +449,11 @@ export const DewBoard: React.FC<DewBoardProps> = ({
         popsRef.current.push({
           id: popIdRef.current++,
           x: dest.x,
-          y: dest.y - 16,
+          y: dest.y - 18,
           value: merge.toValue,
           color: targetPig.edge,
-          startTime: now + slideDuration * 0.6,
-          duration: 680,
+          startTime: now + slideDuration * 0.68,
+          duration: 700,
         });
       }
     }
@@ -429,7 +474,7 @@ export const DewBoard: React.FC<DewBoardProps> = ({
       y: pos.y,
       value: tile.value,
       startTime: now,
-      duration: 280,
+      duration: 300,
     });
 
     const pig = getPigment(tile.value);
@@ -440,14 +485,14 @@ export const DewBoard: React.FC<DewBoardProps> = ({
       edgeColor: pig.edge,
       maxRadius: 46,
       startTime: now,
-      duration: 520,
+      duration: 540,
       seed: tile.id * 7.1,
       isSpawnRipple: true,
       flecks: [],
     });
   }, [spawnPacket]);
 
-  // 60fps Hybrid Render Loop (Watercolor Bleed Canvas + Ferromagnetic Drag Preview + SVG Metaballs)
+  // 60fps Hybrid Render Loop
   useEffect(() => {
     let rafId = 0;
     const svgNS = 'http://www.w3.org/2000/svg';
@@ -469,7 +514,6 @@ export const DewBoard: React.FC<DewBoardProps> = ({
       trailsRef.current = trailsRef.current.filter((tr) => now - tr.startTime < tr.duration);
       popsRef.current = popsRef.current.filter((p) => now - p.startTime < p.duration);
 
-      // Compute active or elastic-recoil drag progress
       const drag = dragRef.current;
       let effectiveDragP = 0;
       if (drag.active && drag.direction && drag.predicted) {
@@ -483,10 +527,10 @@ export const DewBoard: React.FC<DewBoardProps> = ({
           drag.progress = 0;
           effectiveDragP = 0;
         } else {
-          // Elastic spring snap-back recoil
-          const decay = Math.exp(-5.2 * rp);
-          const bounce = Math.cos(rp * Math.PI * 2.2);
-          effectiveDragP = Math.max(0, drag.releaseFromProgress * decay * (0.65 + 0.35 * bounce));
+          // Elastic liquid snap-back wobble when released before commit
+          const decay = Math.exp(-5.0 * rp);
+          const bounce = Math.cos(rp * Math.PI * 2.4);
+          effectiveDragP = Math.max(0, drag.releaseFromProgress * decay * (0.68 + 0.32 * bounce));
         }
       }
 
@@ -505,7 +549,6 @@ export const DewBoard: React.FC<DewBoardProps> = ({
           ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
           ctx.clearRect(0, 0, BOARD_PX, BOARD_PX);
 
-          // Damp slide brush trails
           for (const tr of trailsRef.current) {
             const p = clamp01((now - tr.startTime) / tr.duration);
             const alpha = (1 - easeOutCubic(p)) * 0.28;
@@ -521,16 +564,16 @@ export const DewBoard: React.FC<DewBoardProps> = ({
             ctx.restore();
           }
 
-          // Subtle magnetic paper aura under impending merges during drag
-          if (effectiveDragP > 0.18 && drag.predicted && drag.predicted.merges.length > 0) {
-            const auraP = clamp01((effectiveDragP - 0.18) / 0.82);
+          // Subtle paper wash glow under hourglass merges once waist snaps together (Stage 2)
+          if (effectiveDragP > 0.42 && drag.predicted && drag.predicted.merges.length > 0) {
+            const auraP = clamp01((effectiveDragP - 0.42) / 0.58);
             const tileMap = new Map(tilesRef.current.map((t) => [t.id, t]));
             for (const merge of drag.predicted.merges) {
               const tA = tileMap.get(merge.sourceIds[0]);
               const tB = tileMap.get(merge.sourceIds[1]);
               if (!tA || !tB) continue;
-              const pA = cellCenter(tA.row, tA.col);
-              const pB = cellCenter(tB.row, tB.col);
+              const pA = lastRenderedPosRef.current.get(tA.id) || cellCenter(tA.row, tA.col);
+              const pB = lastRenderedPosRef.current.get(tB.id) || cellCenter(tB.row, tB.col);
               const mx = (pA.x + pB.x) / 2;
               const my = (pA.y + pB.y) / 2;
               const nextPig = getPigment(merge.toValue);
@@ -539,7 +582,7 @@ export const DewBoard: React.FC<DewBoardProps> = ({
               grad.addColorStop(0, nextPig.bleed);
               grad.addColorStop(1, 'rgba(255,255,255,0)');
               ctx.save();
-              ctx.globalAlpha = 0.52 * auraP;
+              ctx.globalAlpha = 0.56 * auraP;
               ctx.fillStyle = grad;
               ctx.beginPath();
               ctx.arc(mx, my, r, 0, Math.PI * 2);
@@ -548,7 +591,6 @@ export const DewBoard: React.FC<DewBoardProps> = ({
             }
           }
 
-          // Watercolor capillary blooms & spawn dew ripples
           for (const b of bloomsRef.current) {
             if (now < b.startTime) continue;
             const p = clamp01((now - b.startTime) / b.duration);
@@ -571,7 +613,7 @@ export const DewBoard: React.FC<DewBoardProps> = ({
               grad.addColorStop(0.88, b.color);
               grad.addColorStop(1, 'rgba(255,255,255,0)');
 
-              ctx.globalAlpha = fade * 0.78;
+              ctx.globalAlpha = fade * 0.8;
               ctx.fillStyle = grad;
               ctx.beginPath();
               const lobes = 24;
@@ -579,7 +621,7 @@ export const DewBoard: React.FC<DewBoardProps> = ({
                 const ang = (i / lobes) * Math.PI * 2;
                 const wobble =
                   1 +
-                  0.09 * Math.sin(ang * 5 + b.seed) +
+                  0.1 * Math.sin(ang * 5 + b.seed) +
                   0.06 * Math.cos(ang * 3 - b.seed * 0.7);
                 const px = b.x + Math.cos(ang) * r * wobble;
                 const py = b.y + Math.sin(ang) * r * wobble;
@@ -589,7 +631,7 @@ export const DewBoard: React.FC<DewBoardProps> = ({
               ctx.closePath();
               ctx.fill();
 
-              ctx.globalAlpha = fade * 0.34;
+              ctx.globalAlpha = fade * 0.36;
               ctx.strokeStyle = b.edgeColor;
               ctx.lineWidth = 1.6;
               ctx.stroke();
@@ -610,7 +652,7 @@ export const DewBoard: React.FC<DewBoardProps> = ({
         }
       }
 
-      // 3. Render Layer 1 (SVG Gooey Metaballs) & Layer 2 (Crisp Rim, Specular, Numerals)
+      // 3. Render Layer 1 (Unified Filtered Organic Lava/Watercolor Blobs) & Layer 2 (Crisp Numerals)
       const gooRoot = svgGooRootRef.current;
       const overlayRoot = svgOverlayRootRef.current;
       if (gooRoot && overlayRoot) {
@@ -620,7 +662,6 @@ export const DewBoard: React.FC<DewBoardProps> = ({
         const currentTiles = tilesRef.current;
         const nextRenderedPos = new Map<number, { x: number; y: number }>();
 
-        // Check if we're currently in live interactive ferromagnetic drag-preview mode
         const showFerroDrag =
           effectiveDragP > 0.01 &&
           drag.direction !== null &&
@@ -632,15 +673,18 @@ export const DewBoard: React.FC<DewBoardProps> = ({
           const dir = drag.direction;
           const vec = dirVector(dir);
           const pNorm = clamp01(effectiveDragP);
-          const pullEase = easeOutQuad(pNorm);
           const overPull = Math.max(0, effectiveDragP - 1);
+
+          // Stage 1 (0.0 -> 0.48): Separate droplets sprout chunky reaching pseudopods across air gap!
+          const stage1P = clamp01(pNorm / 0.48);
+          // Stage 2 (0.46 -> 1.0): Surface-tension snap into ONE cinched hourglass peanut contour!
+          const stage2P = clamp01((pNorm - 0.46) / 0.54);
 
           const tileById = new Map(currentTiles.map((t) => [t.id, t]));
           const moveById = new Map(drag.predicted.movements.map((m) => [m.id, m]));
           const mergeHandledIds = new Set<number>();
 
-          // 3A. Render every predicted MERGING PAIR inside its own isolated gooey metaball group
-          //     so they reach toward each other like ferrofluid and bridge across the gap!
+          // 3A. Predicted MERGING PAIRS — unified `#dew-lava-filter` group!
           for (const merge of drag.predicted.merges) {
             const idA = merge.sourceIds[0];
             const idB = merge.sourceIds[1];
@@ -650,193 +694,124 @@ export const DewBoard: React.FC<DewBoardProps> = ({
             mergeHandledIds.add(idA);
             mergeHandledIds.add(idB);
 
-            const mA = moveById.get(idA);
-            const mB = moveById.get(idB);
             const startA = cellCenter(tA.row, tA.col);
             const startB = cellCenter(tB.row, tB.col);
             const dest = cellCenter(merge.row, merge.col);
 
-            // Both droplets travel partway toward their merge destination AND lean slightly toward each other
-            const travelFraction = 0.44 * pullEase + 0.1 * overPull;
-            let ax = startA.x + (dest.x - startA.x) * travelFraction;
-            let ay = startA.y + (dest.y - startA.y) * travelFraction;
-            let bx = startB.x + (dest.x - startB.x) * travelFraction;
-            let by = startB.y + (dest.y - startB.y) * travelFraction;
+            const initDist = Math.hypot(startB.x - startA.x, startB.y - startA.y);
+            // If tiles are separated by empty cells (>120px), slide the trailing tile closer
+            // during Stage 1/2 so they actually close the distance and snap into the hourglass!
+            const farGapFactor = initDist > 120 ? 0.68 : 0.28;
+            const travelFrac =
+              0.08 * easeOutQuad(stage1P) + (farGapFactor * easeOutQuad(stage2P) + 0.08 * overPull);
 
-            // Even if leading droplet A is already at the wall (`dest`), give it a subtle magnetic pull BACK toward B!
-            const aAtDest = Math.hypot(dest.x - startA.x, dest.y - startA.y) < 1;
-            const bAtDest = Math.hypot(dest.x - startB.x, dest.y - startB.y) < 1;
+            let ax = startA.x + (dest.x - startA.x) * travelFrac;
+            let ay = startA.y + (dest.y - startA.y) * travelFrac;
+            let bx = startB.x + (dest.x - startB.x) * travelFrac;
+            let by = startB.y + (dest.y - startB.y) * travelFrac;
+
+            // Direction vector from A to B
             const dxAB = bx - ax;
             const dyAB = by - ay;
             const distAB = Math.hypot(dxAB, dyAB) || 1;
             const ux = dxAB / distAB;
             const uy = dyAB / distAB;
 
-            if (aAtDest) {
-              const magPull = 7.5 * pullEase;
-              ax += ux * magPull;
-              ay += uy * magPull;
+            // Subtle mutual magnetic lean once Stage 2 hourglass snaps
+            if (stage2P > 0) {
+              const pullIn = Math.min(11, distAB * 0.14) * easeOutQuad(stage2P);
+              ax += ux * pullIn;
+              ay += uy * pullIn;
+              bx -= ux * pullIn;
+              by -= uy * pullIn;
             }
-            if (bAtDest) {
-              const magPull = 7.5 * pullEase;
-              bx -= ux * magPull;
-              by -= uy * magPull;
-            }
-
-            // Extra mutual attraction as drag nears commit threshold
-            const attract = 11 * Math.pow(pNorm, 1.35);
-            ax += ux * attract;
-            ay += uy * attract;
-            bx -= ux * attract;
-            by -= uy * attract;
 
             nextRenderedPos.set(idA, { x: ax, y: ay });
             nextRenderedPos.set(idB, { x: bx, y: by });
 
-            const angleAtoB = Math.atan2(by - ay, bx - ax);
-            const angleBtoA = angleAtoB + Math.PI;
             const curDist = Math.hypot(bx - ax, by - ay);
-
             const fromPig = getPigment(merge.fromValue);
             const toPig = getPigment(merge.toValue);
-            const phaseA = now * 0.0028 + idA * 1.9;
-            const phaseB = now * 0.0028 + idB * 1.9;
-
-            // Ferromagnetic nose protrusion strength scales aggressively with drag progress
-            const reachStrength = 0.42 * pullEase + 0.12 * overPull;
-            const axisStretch = 1 + 0.14 * pullEase;
-            const axisSquish = 1 - 0.07 * pullEase;
-            const rx = DROP_R * (merge.axis === 'horizontal' ? axisStretch : axisSquish);
-            const ry = DROP_R * (merge.axis === 'vertical' ? axisStretch : axisSquish);
 
             const pairGroup = document.createElementNS(svgNS, 'g');
-            pairGroup.setAttribute('filter', 'url(#dew-metaball)');
+            pairGroup.setAttribute('filter', 'url(#dew-lava-filter)');
 
-            const pathA = document.createElementNS(svgNS, 'path');
-            pathA.setAttribute(
-              'd',
-              buildOrganicBlobPath(ax, ay, rx, ry, phaseA, 0.024, angleAtoB, reachStrength)
-            );
-            pathA.setAttribute('fill', fromPig.base);
-            pairGroup.appendChild(pathA);
+            // Organic fluid bodies of A and B (slightly narrower perpendicular as mass flows into pseudopod!)
+            const stretchAlong = 1 + 0.06 * stage1P + 0.07 * stage2P;
+            const narrowPerp = 1 - 0.05 * stage1P - 0.05 * stage2P;
+            const sx = merge.axis === 'horizontal' ? stretchAlong : narrowPerp;
+            const sy = merge.axis === 'vertical' ? stretchAlong : narrowPerp;
 
-            const pathB = document.createElementNS(svgNS, 'path');
-            pathB.setAttribute(
-              'd',
-              buildOrganicBlobPath(bx, by, rx, ry, phaseB, 0.024, angleBtoA, reachStrength)
-            );
-            pathB.setAttribute('fill', fromPig.base);
-            pairGroup.appendChild(pathB);
+            appendOrganicDropletBody(pairGroup, svgNS, ax, ay, sx, sy, idA, now, fromPig.base, 1.12);
+            appendOrganicDropletBody(pairGroup, svgNS, bx, by, sx, sy, idB, now, fromPig.base, 1.12);
 
-            // Reaching ferromagnetic liquid tendril / meniscus filament bridging the two droplets!
-            if (pNorm > 0.14 && curDist > 10) {
-              const bridgeP = clamp01((pNorm - 0.14) / 0.86);
+            // Stage 1: Pronounced chunky rounded pseudopods reaching out from BOTH droplets!
+            // At stage1P = 1.0 (before stage2), tips extend ~28px from center (leaving a clear ~16px air gap for adjacent cells!)
+            // During Stage 2, tips surge forward from 28px -> curDist*0.47, snapping the metaball waist shut into the pinched hourglass!
+            const maxStage1Reach = Math.min(28.5, curDist * 0.28);
+            const stage2Reach = Math.min(curDist * 0.46, maxStage1Reach + 24);
+            const reachDist =
+              maxStage1Reach * easeOutCubic(stage1P) +
+              (stage2Reach - maxStage1Reach) * easeOutQuad(stage2P);
+
+            const tipR = 13.5 + 3.2 * easeOutQuad(stage1P) + 2.5 * stage2P;
+            const stemR = 11.2 + 2.0 * stage1P + 3.0 * stage2P;
+
+            appendPseudopod(pairGroup, svgNS, ax, ay, ux, uy, reachDist, tipR, stemR, fromPig.base);
+            appendPseudopod(pairGroup, svgNS, bx, by, -ux, -uy, reachDist, tipR, stemR, fromPig.base);
+
+            // Stage 2 Hourglass cinched waist bridge (ONLY appears past stage2P > 0.08 so Stage 1 stays cleanly separated!)
+            if (stage2P > 0.08 && curDist > 12) {
+              const waistP = clamp01((stage2P - 0.08) / 0.92);
               const mx = (ax + bx) / 2;
               const my = (ay + by) / 2;
 
-              // Two reaching droplets traveling out from A and B toward the midpoint to kiss & connect
-              const reachFrac = 0.22 + 0.28 * easeOutQuad(bridgeP);
-              const tipR = 13 + 12 * bridgeP;
+              // Concave pinched waist — intentionally narrower than the two main bulbs so it creates
+              // the iconic hourglass/peanut silhouette from the sketch!
+              const waistLen = Math.max(14, curDist * 0.34);
+              const waistThick = 10.5 + 6.5 * easeOutQuad(waistP) + 2.5 * overPull;
+              const waist = document.createElementNS(svgNS, 'ellipse');
+              waist.setAttribute('cx', mx.toFixed(2));
+              waist.setAttribute('cy', my.toFixed(2));
+              waist.setAttribute(
+                'rx',
+                (merge.axis === 'horizontal' ? waistLen : waistThick).toFixed(2)
+              );
+              waist.setAttribute(
+                'ry',
+                (merge.axis === 'vertical' ? waistLen : waistThick).toFixed(2)
+              );
+              waist.setAttribute('fill', fromPig.base);
+              pairGroup.appendChild(waist);
 
-              for (const tip of [
-                {
-                  x: ax + (bx - ax) * reachFrac,
-                  y: ay + (by - ay) * reachFrac,
-                },
-                {
-                  x: bx + (ax - bx) * reachFrac,
-                  y: by + (ay - by) * reachFrac,
-                },
-              ]) {
-                const tendril = document.createElementNS(svgNS, 'circle');
-                tendril.setAttribute('cx', tip.x.toFixed(2));
-                tendril.setAttribute('cy', tip.y.toFixed(2));
-                tendril.setAttribute('r', tipR.toFixed(2));
-                tendril.setAttribute('fill', fromPig.base);
-                pairGroup.appendChild(tendril);
-              }
-
-              // Once past 38% drag, snap a continuous liquid meniscus bridge across the midpoint
-              if (bridgeP > 0.26) {
-                const neckP = clamp01((bridgeP - 0.26) / 0.74);
-                const neckLen = curDist * 0.42;
-                const neckThick = 9 + 16 * easeOutQuad(neckP);
-                const neck = document.createElementNS(svgNS, 'ellipse');
-                neck.setAttribute('cx', mx.toFixed(2));
-                neck.setAttribute('cy', my.toFixed(2));
-                neck.setAttribute(
+              // Subtle next-tier pigment bloom glowing right inside the pinched hourglass neck!
+              if (waistP > 0.35) {
+                const heartP = clamp01((waistP - 0.35) / 0.65);
+                const heart = document.createElementNS(svgNS, 'ellipse');
+                heart.setAttribute('cx', mx.toFixed(2));
+                heart.setAttribute('cy', my.toFixed(2));
+                heart.setAttribute(
                   'rx',
-                  (merge.axis === 'horizontal' ? neckLen : neckThick).toFixed(2)
+                  ((merge.axis === 'horizontal' ? 14 : 9.5) * heartP).toFixed(2)
                 );
-                neck.setAttribute(
+                heart.setAttribute(
                   'ry',
-                  (merge.axis === 'vertical' ? neckLen : neckThick).toFixed(2)
+                  ((merge.axis === 'vertical' ? 14 : 9.5) * heartP).toFixed(2)
                 );
-                neck.setAttribute('fill', fromPig.base);
-                pairGroup.appendChild(neck);
-
-                // Hint of the next higher-tier pigment blooming softly right in the heart of the bridge!
-                if (neckP > 0.35) {
-                  const heartP = clamp01((neckP - 0.35) / 0.65);
-                  const heart = document.createElementNS(svgNS, 'ellipse');
-                  heart.setAttribute('cx', mx.toFixed(2));
-                  heart.setAttribute('cy', my.toFixed(2));
-                  heart.setAttribute(
-                    'rx',
-                    ((merge.axis === 'horizontal' ? 16 : 11) * heartP).toFixed(2)
-                  );
-                  heart.setAttribute(
-                    'ry',
-                    ((merge.axis === 'vertical' ? 16 : 11) * heartP).toFixed(2)
-                  );
-                  heart.setAttribute('fill', toPig.base);
-                  heart.setAttribute('opacity', (0.72 * heartP).toFixed(2));
-                  pairGroup.appendChild(heart);
-                }
+                heart.setAttribute('fill', toPig.base);
+                heart.setAttribute('opacity', (0.68 * heartP).toFixed(2));
+                pairGroup.appendChild(heart);
               }
             }
 
             gooRoot.appendChild(pairGroup);
 
-            // Crisp unfiltered details & numerals for both reaching droplets
-            const detailScale = 1 - 0.04 * pullEase;
-            renderDropletDetails(
-              overlayRoot,
-              svgNS,
-              ax,
-              ay,
-              rx,
-              ry,
-              phaseA,
-              0.024,
-              tA.value,
-              1,
-              detailScale,
-              angleAtoB,
-              reachStrength * 0.72
-            );
-            renderDropletDetails(
-              overlayRoot,
-              svgNS,
-              bx,
-              by,
-              rx,
-              ry,
-              phaseB,
-              0.024,
-              tB.value,
-              1,
-              detailScale,
-              angleBtoA,
-              reachStrength * 0.72
-            );
-
-            // Unused-var guard for mA/mB
-            void mA;
-            void mB;
+            // Crisp unfiltered numerals floating cleanly over the unified hourglass blob (no seam!)
+            appendCrispNumeral(overlayRoot, svgNS, ax, ay, tA.value, 1, 1);
+            appendCrispNumeral(overlayRoot, svgNS, bx, by, tB.value, 1, 1);
           }
 
-          // 3B. Render non-merging tiles with anticipatory slide lean (or subtle blocked tension)
+          // 3B. Non-merging tiles: individual filtered organic droplets leaning subtly with the drag
           for (const tile of currentTiles) {
             if (mergeHandledIds.has(tile.id)) continue;
             const m = moveById.get(tile.id);
@@ -848,20 +823,19 @@ export const DewBoard: React.FC<DewBoardProps> = ({
 
             let x = rest.x;
             let y = rest.y;
-            let scaleX = 1;
-            let scaleY = 1;
+            let sx = 1;
+            let sy = 1;
 
             if (canSlide) {
-              const frac = 0.34 * pullEase + 0.06 * overPull;
+              const frac = 0.28 * easeOutQuad(pNorm) + 0.06 * overPull;
               x = rest.x + travelX * frac;
               y = rest.y + travelY * frac;
               const isHoriz = Math.abs(travelX) > Math.abs(travelY);
-              const stretch = 0.09 * pullEase;
-              scaleX = isHoriz ? 1 + stretch : 1 - stretch * 0.45;
-              scaleY = isHoriz ? 1 - stretch * 0.45 : 1 + stretch;
+              const stretch = 0.08 * easeOutQuad(pNorm);
+              sx = isHoriz ? 1 + stretch : 1 - stretch * 0.4;
+              sy = isHoriz ? 1 - stretch * 0.4 : 1 + stretch;
             } else {
-              // Subtle tactile resistance lean for blocked tiles
-              const resist = 3.2 * pullEase;
+              const resist = 3.0 * easeOutQuad(pNorm);
               x = rest.x + vec.dx * resist;
               y = rest.y + vec.dy * resist;
             }
@@ -869,16 +843,12 @@ export const DewBoard: React.FC<DewBoardProps> = ({
             nextRenderedPos.set(tile.id, { x, y });
 
             const pig = getPigment(tile.value);
-            const rx = DROP_R * scaleX;
-            const ry = DROP_R * scaleY;
-            const breathPhase = now * 0.0017 + tile.id * 1.9;
+            const soloGroup = document.createElementNS(svgNS, 'g');
+            soloGroup.setAttribute('filter', 'url(#dew-lava-filter)');
+            appendOrganicDropletBody(soloGroup, svgNS, x, y, sx, sy, tile.id, now, pig.base, 1.0);
+            gooRoot.appendChild(soloGroup);
 
-            const dropPath = document.createElementNS(svgNS, 'path');
-            dropPath.setAttribute('d', buildOrganicBlobPath(x, y, rx, ry, breathPhase, 0.018));
-            dropPath.setAttribute('fill', pig.base);
-            gooRoot.appendChild(dropPath);
-
-            renderDropletDetails(overlayRoot, svgNS, x, y, rx, ry, breathPhase, 0.018, tile.value, 1, 1);
+            appendCrispNumeral(overlayRoot, svgNS, x, y, tile.value, 1, 1);
           }
 
           lastRenderedPosRef.current = nextRenderedPos;
@@ -886,151 +856,122 @@ export const DewBoard: React.FC<DewBoardProps> = ({
           return;
         }
 
-        // 3C. Standard resting / committed slide / organic merge coalescence rendering
+        // 3C. Standard resting / committed slide / organic hourglass merge coalescence rendering
         for (const tile of currentTiles) {
           const merge = mergesRef.current.get(tile.id);
           const slide = slidesRef.current.get(tile.id);
           const spawn = spawnsRef.current.get(tile.id);
           const restPos = cellCenter(tile.row, tile.col);
-          const breathPhase = now * 0.0017 + tile.id * 1.9;
 
           if (merge) {
             nextRenderedPos.set(tile.id, { x: merge.x, y: merge.y });
             const elapsed = now - merge.startTime;
             const slideP = clamp01(elapsed / merge.slideDuration);
-            const wobbleP = clamp01((elapsed - merge.slideDuration * 0.58) / merge.wobbleDuration);
+            const wobbleP = clamp01((elapsed - merge.slideDuration * 0.62) / merge.wobbleDuration);
 
             const fromPig = getPigment(merge.fromValue);
             const toPig = getPigment(merge.toValue);
 
             const pairGroup = document.createElementNS(svgNS, 'g');
-            pairGroup.setAttribute('filter', 'url(#dew-metaball)');
+            pairGroup.setAttribute('filter', 'url(#dew-lava-filter)');
 
-            if (slideP < 0.92) {
-              const moveT = easeInOutQuart(clamp01(slideP / 0.84));
+            if (slideP < 0.94) {
+              const moveT = easeInOutCubic(clamp01(slideP / 0.88));
               const ax = merge.sourceA.fromX + (merge.x - merge.sourceA.fromX) * moveT;
               const ay = merge.sourceA.fromY + (merge.y - merge.sourceA.fromY) * moveT;
               const bx = merge.sourceB.fromX + (merge.x - merge.sourceB.fromX) * moveT;
               const by = merge.sourceB.fromY + (merge.y - merge.sourceB.fromY) * moveT;
 
-              const dist = Math.hypot(bx - ax, by - ay);
-              const stretchAmt = Math.sin(moveT * Math.PI) * 0.24;
-              const rx = DROP_R * (merge.axis === 'horizontal' ? 1 + stretchAmt : 1 - stretchAmt * 0.45);
-              const ry = DROP_R * (merge.axis === 'vertical' ? 1 + stretchAmt : 1 - stretchAmt * 0.45);
+              const dx = bx - ax;
+              const dy = by - ay;
+              const dist = Math.hypot(dx, dy);
+              const ux = dist > 0.5 ? dx / dist : 1;
+              const uy = dist > 0.5 ? dy / dist : 0;
 
-              const blobA = document.createElementNS(svgNS, 'ellipse');
-              blobA.setAttribute('cx', ax.toFixed(2));
-              blobA.setAttribute('cy', ay.toFixed(2));
-              blobA.setAttribute('rx', rx.toFixed(2));
-              blobA.setAttribute('ry', ry.toFixed(2));
-              blobA.setAttribute('fill', fromPig.base);
-              pairGroup.appendChild(blobA);
+              const stretchAmt = Math.sin(moveT * Math.PI) * 0.16;
+              const sx = merge.axis === 'horizontal' ? 1 + stretchAmt : 1 - stretchAmt * 0.4;
+              const sy = merge.axis === 'vertical' ? 1 + stretchAmt : 1 - stretchAmt * 0.4;
 
-              const blobB = document.createElementNS(svgNS, 'ellipse');
-              blobB.setAttribute('cx', bx.toFixed(2));
-              blobB.setAttribute('cy', by.toFixed(2));
-              blobB.setAttribute('rx', rx.toFixed(2));
-              blobB.setAttribute('ry', ry.toFixed(2));
-              blobB.setAttribute('fill', fromPig.base);
-              pairGroup.appendChild(blobB);
+              appendOrganicDropletBody(pairGroup, svgNS, ax, ay, sx, sy, merge.id * 2, now, fromPig.base, 1.05);
+              appendOrganicDropletBody(pairGroup, svgNS, bx, by, sx, sy, merge.id * 2 + 1, now, fromPig.base, 1.05);
 
-              if (dist < 130 && dist > 6) {
-                const bridgeStrength = clamp01(1 - dist / 130);
-                const mx = (ax + bx) / 2;
-                const my = (ay + by) / 2;
-                const neck = document.createElementNS(svgNS, 'ellipse');
-                const neckMajor = dist * 0.44 + 12;
-                const neckMinor = 14 + 22 * bridgeStrength;
-                neck.setAttribute('cx', mx.toFixed(2));
-                neck.setAttribute('cy', my.toFixed(2));
-                neck.setAttribute(
-                  'rx',
-                  (merge.axis === 'horizontal' ? neckMajor : neckMinor).toFixed(2)
-                );
-                neck.setAttribute(
-                  'ry',
-                  (merge.axis === 'vertical' ? neckMajor : neckMinor).toFixed(2)
-                );
-                neck.setAttribute('fill', fromPig.base);
-                pairGroup.appendChild(neck);
-              }
+              // Show pseudopods -> hourglass bridge during committed slide too!
+              if (dist > 8) {
+                const reach = Math.min(dist * 0.46, 36);
+                appendPseudopod(pairGroup, svgNS, ax, ay, ux, uy, reach, 17, 13.5, fromPig.base);
+                appendPseudopod(pairGroup, svgNS, bx, by, -ux, -uy, reach, 17, 13.5, fromPig.base);
 
-              const srcAlpha = clamp01(1 - moveT * 1.45);
-              if (srcAlpha > 0.02) {
-                for (const pt of [
-                  { x: ax, y: ay },
-                  { x: bx, y: by },
-                ]) {
-                  const txt = document.createElementNS(svgNS, 'text');
-                  txt.setAttribute('x', pt.x.toFixed(2));
-                  txt.setAttribute('y', pt.y.toFixed(2));
-                  txt.setAttribute('text-anchor', 'middle');
-                  txt.setAttribute('dominant-baseline', 'central');
-                  txt.setAttribute('fill', fromPig.ink);
-                  txt.setAttribute('opacity', srcAlpha.toFixed(2));
-                  txt.setAttribute('class', 'dew-numeral');
-                  txt.setAttribute('font-size', String(getNumeralFontSize(merge.fromValue)));
-                  txt.textContent = String(merge.fromValue);
-                  overlayRoot.appendChild(txt);
+                if (dist < 118) {
+                  const mx = (ax + bx) / 2;
+                  const my = (ay + by) / 2;
+                  const bridgeStrength = clamp01(1 - dist / 118);
+                  const waist = document.createElementNS(svgNS, 'ellipse');
+                  waist.setAttribute('cx', mx.toFixed(2));
+                  waist.setAttribute('cy', my.toFixed(2));
+                  waist.setAttribute(
+                    'rx',
+                    (merge.axis === 'horizontal' ? dist * 0.38 : 12 + 15 * bridgeStrength).toFixed(2)
+                  );
+                  waist.setAttribute(
+                    'ry',
+                    (merge.axis === 'vertical' ? dist * 0.38 : 12 + 15 * bridgeStrength).toFixed(2)
+                  );
+                  waist.setAttribute('fill', fromPig.base);
+                  pairGroup.appendChild(waist);
                 }
               }
+
+              const srcAlpha = clamp01(1 - moveT * 1.4);
+              appendCrispNumeral(overlayRoot, svgNS, ax, ay, merge.fromValue, srcAlpha, 1);
+              appendCrispNumeral(overlayRoot, svgNS, bx, by, merge.fromValue, srcAlpha, 1);
             }
 
             if (wobbleP > 0) {
-              const decay = Math.exp(-5.4 * wobbleP);
-              const osc = Math.cos(wobbleP * Math.PI * 3.4);
-              const impactSquash = -0.24 * decay * osc;
-              const volumePop = 1 + 0.14 * Math.sin(clamp01(wobbleP * 2.2) * Math.PI) * decay;
+              // Juicy surface-tension gulp & damped harmonic wobble
+              const decay = Math.exp(-5.0 * wobbleP);
+              const osc = Math.cos(wobbleP * Math.PI * 3.2);
+              const impactSquash = -0.25 * decay * osc;
+              const volumePop = 1 + 0.16 * Math.sin(clamp01(wobbleP * 2.1) * Math.PI) * decay;
 
-              const scaleX =
-                volumePop * (merge.axis === 'horizontal' ? 1 + impactSquash : 1 - impactSquash * 0.85);
-              const scaleY =
-                volumePop * (merge.axis === 'vertical' ? 1 + impactSquash : 1 - impactSquash * 0.85);
+              const sx =
+                volumePop * (merge.axis === 'horizontal' ? 1 + impactSquash : 1 - impactSquash * 0.82);
+              const sy =
+                volumePop * (merge.axis === 'vertical' ? 1 + impactSquash : 1 - impactSquash * 0.82);
 
-              const rx = DROP_R * scaleX;
-              const ry = DROP_R * scaleY;
               const bloomFillP = easeOutCubic(clamp01(wobbleP / 0.42));
-              const organicAmp = 0.025 + 0.045 * decay;
 
-              if (bloomFillP < 0.98) {
-                const outerPath = document.createElementNS(svgNS, 'path');
-                outerPath.setAttribute(
-                  'd',
-                  buildOrganicBlobPath(merge.x, merge.y, rx, ry, breathPhase, organicAmp)
-                );
-                outerPath.setAttribute('fill', fromPig.base);
-                pairGroup.appendChild(outerPath);
-              }
-
-              const newPigPath = document.createElementNS(svgNS, 'path');
-              newPigPath.setAttribute(
-                'd',
-                buildOrganicBlobPath(
+              if (bloomFillP < 0.96) {
+                appendOrganicDropletBody(
+                  pairGroup,
+                  svgNS,
                   merge.x,
                   merge.y,
-                  rx * (0.28 + 0.72 * bloomFillP),
-                  ry * (0.28 + 0.72 * bloomFillP),
-                  breathPhase + 0.8,
-                  organicAmp
-                )
-              );
-              newPigPath.setAttribute('fill', toPig.base);
-              pairGroup.appendChild(newPigPath);
+                  sx,
+                  sy,
+                  merge.id,
+                  now,
+                  fromPig.base,
+                  1 + 0.35 * decay
+                );
+              }
 
-              const overlayAlpha = easeOutCubic(clamp01(wobbleP / 0.25));
-              renderDropletDetails(
-                overlayRoot,
+              const newScale = 0.32 + 0.68 * bloomFillP;
+              appendOrganicDropletBody(
+                pairGroup,
                 svgNS,
                 merge.x,
                 merge.y,
-                rx,
-                ry,
-                breathPhase,
-                organicAmp,
-                tile.value,
-                overlayAlpha,
-                0.76 + 0.24 * easeOutCubic(clamp01(wobbleP / 0.35))
+                sx * newScale,
+                sy * newScale,
+                merge.id + 7,
+                now,
+                toPig.base,
+                1 + 0.35 * decay
               );
+
+              const txtAlpha = easeOutCubic(clamp01(wobbleP / 0.25));
+              const txtScale = 0.75 + 0.25 * easeOutCubic(clamp01(wobbleP / 0.36));
+              appendCrispNumeral(overlayRoot, svgNS, merge.x, merge.y, tile.value, txtAlpha, txtScale);
             }
 
             gooRoot.appendChild(pairGroup);
@@ -1039,8 +980,8 @@ export const DewBoard: React.FC<DewBoardProps> = ({
 
           let x = restPos.x;
           let y = restPos.y;
-          let scaleX = 1;
-          let scaleY = 1;
+          let sx = 1;
+          let sy = 1;
           let alpha = 1;
 
           if (slide) {
@@ -1049,47 +990,43 @@ export const DewBoard: React.FC<DewBoardProps> = ({
             x = slide.fromX + (slide.toX - slide.fromX) * t;
             y = slide.fromY + (slide.toY - slide.fromY) * t;
 
-            const vel = Math.sin(p * Math.PI) * Math.min(0.16, 0.06 * slide.distanceCells);
+            const vel = Math.sin(p * Math.PI) * Math.min(0.18, 0.065 * slide.distanceCells);
             const horiz = Math.abs(slide.toX - slide.fromX) > Math.abs(slide.toY - slide.fromY);
-            scaleX = horiz ? 1 + vel : 1 - vel * 0.4;
-            scaleY = horiz ? 1 - vel * 0.4 : 1 + vel;
+            sx = horiz ? 1 + vel : 1 - vel * 0.42;
+            sy = horiz ? 1 - vel * 0.42 : 1 + vel;
           } else if (spawn) {
             const p = clamp01((now - spawn.startTime) / spawn.duration);
             const bounce =
-              p < 0.65
-                ? easeOutCubic(p / 0.65) * 1.09
-                : 1.09 - 0.09 * easeOutCubic((p - 0.65) / 0.35);
-            scaleX = Math.max(0.08, bounce);
-            scaleY = Math.max(0.08, bounce);
+              p < 0.62
+                ? easeOutCubic(p / 0.62) * 1.12
+                : 1.12 - 0.12 * easeOutCubic((p - 0.62) / 0.38);
+            sx = Math.max(0.12, bounce);
+            sy = Math.max(0.12, bounce);
             alpha = clamp01(p * 2.2);
           }
 
           nextRenderedPos.set(tile.id, { x, y });
 
           const pig = getPigment(tile.value);
-          const rx = DROP_R * scaleX;
-          const ry = DROP_R * scaleY;
-          const organicAmp = 0.018;
+          const soloGroup = document.createElementNS(svgNS, 'g');
+          soloGroup.setAttribute('filter', 'url(#dew-lava-filter)');
+          soloGroup.setAttribute('opacity', alpha.toFixed(2));
 
-          const dropPath = document.createElementNS(svgNS, 'path');
-          dropPath.setAttribute('d', buildOrganicBlobPath(x, y, rx, ry, breathPhase, organicAmp));
-          dropPath.setAttribute('fill', pig.base);
-          dropPath.setAttribute('opacity', alpha.toFixed(2));
-          gooRoot.appendChild(dropPath);
+          // Rare high-tier luminous aura (256+)
+          if (pig.glow) {
+            const halo = document.createElementNS(svgNS, 'circle');
+            halo.setAttribute('cx', x.toFixed(2));
+            halo.setAttribute('cy', y.toFixed(2));
+            halo.setAttribute('r', (44 * Math.max(sx, sy)).toFixed(2));
+            halo.setAttribute('fill', pig.glow);
+            halo.setAttribute('opacity', (alpha * 0.52).toFixed(2));
+            gooRoot.appendChild(halo);
+          }
 
-          renderDropletDetails(
-            overlayRoot,
-            svgNS,
-            x,
-            y,
-            rx,
-            ry,
-            breathPhase,
-            organicAmp,
-            tile.value,
-            alpha,
-            Math.min(scaleX, scaleY)
-          );
+          appendOrganicDropletBody(soloGroup, svgNS, x, y, sx, sy, tile.id, now, pig.base, 1.0);
+          gooRoot.appendChild(soloGroup);
+
+          appendCrispNumeral(overlayRoot, svgNS, x, y, tile.value, alpha, Math.min(sx, sy));
         }
 
         lastRenderedPosRef.current = nextRenderedPos;
@@ -1119,7 +1056,7 @@ export const DewBoard: React.FC<DewBoardProps> = ({
     return () => cancelAnimationFrame(rafId);
   }, []);
 
-  // Unified Pointer Drag Handlers (Mouse + Touch) for Live Ferromagnetic Reaching
+  // Unified Pointer Drag Handlers (Mouse + Touch)
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 && e.pointerType === 'mouse') return;
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -1137,7 +1074,7 @@ export const DewBoard: React.FC<DewBoardProps> = ({
       releasing: false,
       releaseStartTime: 0,
       releaseFromProgress: 0,
-      releaseDuration: 210,
+      releaseDuration: 230,
     };
   };
 
@@ -1172,7 +1109,6 @@ export const DewBoard: React.FC<DewBoardProps> = ({
     }
 
     const rawP = (primaryDist - DRAG_DEADZONE_PX) / DRAG_COMMIT_PX;
-    // Allow slight rubbery overpull past 1.0 (capped at 1.18)
     drag.progress = rawP <= 1 ? rawP : 1 + Math.min(0.18, (rawP - 1) * 0.25);
   };
 
@@ -1189,7 +1125,7 @@ export const DewBoard: React.FC<DewBoardProps> = ({
     const dy = e.clientY - drag.startY;
     const dist = Math.max(Math.abs(dx), Math.abs(dy));
     const dt = Math.max(16, performance.now() - drag.startTime);
-    const velocity = dist / dt; // px per ms
+    const velocity = dist / dt;
 
     const dir = drag.direction;
     const predicted = drag.predicted;
@@ -1198,16 +1134,14 @@ export const DewBoard: React.FC<DewBoardProps> = ({
     drag.active = false;
     drag.pointerId = null;
 
-    // Commit if dragged past 68% threshold OR a crisp intentional flick (>0.42 px/ms & >=20px)
+    // Commit if dragged into Stage 2 hourglass (>= 64%) OR quick intentional flick
     const shouldCommit =
       !cancelled &&
       dir !== null &&
-      (progress >= 0.68 || (velocity >= 0.42 && dist >= 20));
+      (progress >= 0.64 || (velocity >= 0.42 && dist >= 22));
 
     if (shouldCommit && dir) {
       if (predicted && predicted.changed) {
-        // Snapshot the current stretched ferromagnetic positions so the committed
-        // merge animation continues seamlessly from right where the user pulled!
         pendingDragStartPositionsRef.current = new Map(lastRenderedPosRef.current);
       }
       drag.releasing = false;
@@ -1216,11 +1150,10 @@ export const DewBoard: React.FC<DewBoardProps> = ({
       drag.progress = 0;
       onSwipe(dir);
     } else if (dir && predicted && progress > 0.03) {
-      // Elastic spring snap-back recoil if released early
       drag.releasing = true;
       drag.releaseStartTime = performance.now();
       drag.releaseFromProgress = progress;
-      drag.releaseDuration = 220;
+      drag.releaseDuration = 230;
     } else {
       drag.releasing = false;
       drag.direction = null;
@@ -1242,7 +1175,7 @@ export const DewBoard: React.FC<DewBoardProps> = ({
       role="application"
       aria-label="Dew 2048 game board — drag or swipe to pull and fuse pigments"
     >
-      {/* Recessed ceramic palette wells */}
+      {/* Recessed ceramic watercolor palette dimples */}
       <div className="dew-wells-grid" aria-hidden="true">
         {Array.from({ length: 16 }).map((_, idx) => (
           <div key={idx} className="dew-well" />
@@ -1258,22 +1191,31 @@ export const DewBoard: React.FC<DewBoardProps> = ({
         aria-hidden="true"
       />
 
-      {/* Layer 1 & Layer 2: Organic metaball pigment droplets + crisp specular & serif numerals */}
+      {/* Layer 1 & Layer 2: Unified organic lava-lamp/watercolor blobs + crisp serif numerals */}
       <svg
         className="dew-svg-stage"
         viewBox={`0 0 ${BOARD_PX} ${BOARD_PX}`}
         xmlns="http://www.w3.org/2000/svg"
       >
         <defs>
+          {/*
+            Unified Organic Watercolor Dew Filter:
+            1. Gaussian blur + alpha threshold melts multi-lobe drops & reaching pseudopods
+               into ONE continuous organic silhouette (single blob, pear-reaching pair, or cinched hourglass).
+            2. Erode creates an unbroken darker watercolor backrun rim around the ENTIRE fused contour (zero seam!).
+            3. Shifted inner mask creates a soft top-left sunlit dew crescent across the fused shape.
+            4. Soft drop shadow grounds the living liquid droplet on the cotton-rag paper tray.
+          */}
           <filter
-            id="dew-metaball"
-            x="-26%"
-            y="-26%"
-            width="152%"
-            height="152%"
+            id="dew-lava-filter"
+            x="-40%"
+            y="-40%"
+            width="180%"
+            height="180%"
             colorInterpolationFilters="sRGB"
           >
-            <feGaussianBlur in="SourceGraphic" stdDeviation="9.5" result="blur" />
+            {/* 1. Metaball threshold */}
+            <feGaussianBlur in="SourceGraphic" stdDeviation="8.5" result="blur" />
             <feColorMatrix
               in="blur"
               mode="matrix"
@@ -1281,16 +1223,61 @@ export const DewBoard: React.FC<DewBoardProps> = ({
                 1 0 0 0 0
                 0 1 0 0 0
                 0 0 1 0 0
-                0 0 0 24 -10.5"
+                0 0 0 26 -11.5"
               result="goo"
             />
-          </filter>
 
-          <radialGradient id="dew-specular-grad" cx="35%" cy="28%" r="60%">
-            <stop offset="0%" stopColor="#ffffff" stopOpacity="0.85" />
-            <stop offset="55%" stopColor="#ffffff" stopOpacity="0.18" />
-            <stop offset="100%" stopColor="#ffffff" stopOpacity="0" />
-          </radialGradient>
+            {/* 2. Soft grounded shadow on watercolor paper */}
+            <feOffset in="goo" dx="0" dy="3.2" result="shadowOff" />
+            <feGaussianBlur in="shadowOff" stdDeviation="3.2" result="shadowBlur" />
+            <feColorMatrix
+              in="shadowBlur"
+              type="matrix"
+              values="
+                0.22 0 0 0 0
+                0 0.18 0 0 0
+                0 0 0.13 0 0
+                0 0 0 0.22 0"
+              result="softShadow"
+            />
+
+            {/* 3. Continuous watercolor backrun edge rim around unified silhouette */}
+            <feMorphology in="goo" operator="erode" radius="3.0" result="eroded" />
+            <feGaussianBlur in="eroded" stdDeviation="2.0" result="softEroded" />
+            <feComposite in="goo" in2="softEroded" operator="out" result="rimBand" />
+            <feColorMatrix
+              in="rimBand"
+              type="matrix"
+              values="
+                0.62 0 0 0 0
+                0 0.62 0 0 0
+                0 0 0.62 0 0
+                0 0 0 0.68 0"
+              result="darkRim"
+            />
+
+            {/* 4. Continuous top-left dewdrop specular sheen */}
+            <feOffset in="eroded" dx="3.2" dy="4.2" result="shiftedEroded" />
+            <feComposite in="eroded" in2="shiftedEroded" operator="out" result="crescentRaw" />
+            <feGaussianBlur in="crescentRaw" stdDeviation="1.9" result="crescentBlur" />
+            <feColorMatrix
+              in="crescentBlur"
+              type="matrix"
+              values="
+                0 0 0 0 1
+                0 0 0 0 0.99
+                0 0 0 0 0.96
+                0 0 0 0.44 0"
+              result="glossSheen"
+            />
+
+            <feMerge>
+              <feMergeNode in="softShadow" />
+              <feMergeNode in="goo" />
+              <feMergeNode in="darkRim" />
+              <feMergeNode in="glossSheen" />
+            </feMerge>
+          </filter>
         </defs>
 
         <g ref={svgGooRootRef} />
@@ -1299,82 +1286,3 @@ export const DewBoard: React.FC<DewBoardProps> = ({
     </div>
   );
 };
-
-function renderDropletDetails(
-  overlayRoot: SVGGElement,
-  svgNS: string,
-  x: number,
-  y: number,
-  rx: number,
-  ry: number,
-  phase: number,
-  organicAmp: number,
-  value: number,
-  alpha: number,
-  textScale: number,
-  pullAngle?: number,
-  pullStrength = 0
-) {
-  const pig = getPigment(value);
-
-  // Subtle luminous halo for 256+ rare pigments
-  if (pig.glow) {
-    const halo = document.createElementNS(svgNS, 'ellipse');
-    halo.setAttribute('cx', x.toFixed(2));
-    halo.setAttribute('cy', y.toFixed(2));
-    halo.setAttribute('rx', (rx * 1.12).toFixed(2));
-    halo.setAttribute('ry', (ry * 1.12).toFixed(2));
-    halo.setAttribute('fill', pig.glow);
-    halo.setAttribute('opacity', (alpha * 0.55).toFixed(2));
-    overlayRoot.appendChild(halo);
-  }
-
-  // Soft watercolor core translucency
-  const core = document.createElementNS(svgNS, 'ellipse');
-  core.setAttribute('cx', (x - rx * 0.08).toFixed(2));
-  core.setAttribute('cy', (y - ry * 0.08).toFixed(2));
-  core.setAttribute('rx', (rx * 0.68).toFixed(2));
-  core.setAttribute('ry', (ry * 0.65).toFixed(2));
-  core.setAttribute('fill', pig.core);
-  core.setAttribute('opacity', (alpha * 0.42).toFixed(2));
-  overlayRoot.appendChild(core);
-
-  // Watercolor backrun edge pooling rim (follows ferromagnetic nose when reaching!)
-  const rim = document.createElementNS(svgNS, 'path');
-  rim.setAttribute(
-    'd',
-    buildOrganicBlobPath(x, y, rx * 0.96, ry * 0.96, phase, organicAmp, pullAngle, pullStrength)
-  );
-  rim.setAttribute('fill', 'none');
-  rim.setAttribute('stroke', pig.edge);
-  rim.setAttribute('stroke-width', '2.1');
-  rim.setAttribute('opacity', (alpha * 0.34).toFixed(2));
-  overlayRoot.appendChild(rim);
-
-  // Dewdrop sunlit specular crescent highlight
-  const sheen = document.createElementNS(svgNS, 'ellipse');
-  sheen.setAttribute('cx', (x - rx * 0.28).toFixed(2));
-  sheen.setAttribute('cy', (y - ry * 0.3).toFixed(2));
-  sheen.setAttribute('rx', (rx * 0.26).toFixed(2));
-  sheen.setAttribute('ry', (ry * 0.14).toFixed(2));
-  sheen.setAttribute(
-    'transform',
-    `rotate(-28 ${(x - rx * 0.28).toFixed(1)} ${(y - ry * 0.3).toFixed(1)})`
-  );
-  sheen.setAttribute('fill', 'url(#dew-specular-grad)');
-  sheen.setAttribute('opacity', (alpha * pig.highlightOpacity).toFixed(2));
-  overlayRoot.appendChild(sheen);
-
-  // Crisp editorial serif numeral
-  const txt = document.createElementNS(svgNS, 'text');
-  txt.setAttribute('x', x.toFixed(2));
-  txt.setAttribute('y', (y + 1).toFixed(2));
-  txt.setAttribute('text-anchor', 'middle');
-  txt.setAttribute('dominant-baseline', 'central');
-  txt.setAttribute('fill', pig.ink);
-  txt.setAttribute('opacity', alpha.toFixed(2));
-  txt.setAttribute('class', 'dew-numeral');
-  txt.setAttribute('font-size', (getNumeralFontSize(value) * textScale).toFixed(1));
-  txt.textContent = String(value);
-  overlayRoot.appendChild(txt);
-}

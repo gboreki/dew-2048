@@ -360,9 +360,9 @@ body::before {
 }
 
 .dew-well {
-  border-radius: 26%;
+  border-radius: 46%;
   background: radial-gradient(circle at 55% 60%, #e2d8c5 0%, #d8ccb5 100%);
-  box-shadow: inset 0 2px 6px rgba(84, 68, 44, 0.13), 0 1px 0 rgba(255, 252, 244, 0.55);
+  box-shadow: inset 0 2px 7px rgba(84, 68, 44, 0.14), 0 1px 0 rgba(255, 252, 244, 0.58);
 }
 
 .dew-bleed-canvas,
