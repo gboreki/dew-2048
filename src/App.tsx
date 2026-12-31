@@ -6,6 +6,7 @@ import {
   ExternalLink,
   LogIn,
   RotateCcw,
+  Send,
   Sparkles,
   Volume2,
   VolumeX,
@@ -40,6 +41,8 @@ interface GameState {
   status: 'active' | 'over';
   wonReached: boolean;
   claimed: boolean;
+  guestDisplayName: string | null;
+  guestEntryId: string | null;
 }
 
 export default function App() {
@@ -48,6 +51,10 @@ export default function App() {
   const [signingIn, setSigningIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [needsStandaloneLink, setNeedsStandaloneLink] = useState(false);
+
+  const [guestNameDraft, setGuestNameDraft] = useState('');
+  const [submittingGuest, setSubmittingGuest] = useState(false);
+  const [guestError, setGuestError] = useState<string | null>(null);
 
   const [game, setGame] = useState<GameState | null>(null);
   const [bestScore, setBestScore] = useState<number>(0);
@@ -105,7 +112,13 @@ export default function App() {
         const data = await resp.json();
         setGame((prev) =>
           prev && prev.gameId === data.gameId
-            ? { ...prev, claimed: true, gameSecret: undefined }
+            ? {
+                ...prev,
+                claimed: true,
+                gameSecret: undefined,
+                guestDisplayName: null,
+                guestEntryId: null,
+              }
             : prev
         );
         if (typeof data.personalBest === 'number' && data.personalBest > 0) {
@@ -126,6 +139,7 @@ export default function App() {
     moveQueueRef.current = [];
     setShowWinModal(false);
     setErrorBanner(null);
+    setGuestError(null);
     setSyncState('starting');
 
     try {
@@ -150,6 +164,8 @@ export default function App() {
         status: data.status,
         wonReached: Boolean(data.wonReached),
         claimed: Boolean(data.claimed),
+        guestDisplayName: data.guestDisplayName || null,
+        guestEntryId: data.guestEntryId || null,
       };
       setGame(nextGame);
       if (typeof data.personalBest === 'number' && data.personalBest > 0) {
@@ -267,6 +283,8 @@ export default function App() {
             status: data.status,
             wonReached: Boolean(data.wonReached),
             claimed: Boolean(data.claimed),
+            guestDisplayName: data.guestDisplayName || null,
+            guestEntryId: data.guestEntryId || null,
           };
 
           setGame(reconciled);
@@ -316,6 +334,8 @@ export default function App() {
                 status: truth.status,
                 wonReached: Boolean(truth.wonReached),
                 claimed: Boolean(truth.claimed),
+                guestDisplayName: truth.guestDisplayName || null,
+                guestEntryId: truth.guestEntryId || null,
               };
               setGame(recovered);
               gameRef.current = recovered;
@@ -386,6 +406,48 @@ export default function App() {
     window.addEventListener('keydown', onKeyDown, { passive: false });
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [enqueueMove]);
+
+  const handleSubmitGuest = useCallback(async (rawName: string) => {
+    const current = gameRef.current;
+    if (!current || !current.gameSecret) return;
+    const trimmed = rawName.trim();
+    if (trimmed.length < 2 || trimmed.length > 24) {
+      setGuestError('Enter a nickname between 2 and 24 characters.');
+      return;
+    }
+
+    setSubmittingGuest(true);
+    setGuestError(null);
+    try {
+      const resp = await fetch(`/api/games/${current.gameId}/submit-guest`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Game-Secret': current.gameSecret,
+        },
+        body: JSON.stringify({ displayName: trimmed }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(data.error || 'Could not record guest score');
+      }
+      setGame((prev) =>
+        prev && prev.gameId === data.gameId
+          ? {
+              ...prev,
+              guestDisplayName: data.guestDisplayName || trimmed,
+              guestEntryId: data.guestEntryId || `guest_${data.gameId}`,
+            }
+          : prev
+      );
+      setPersonalBestFlash(true);
+      window.setTimeout(() => setPersonalBestFlash(false), 2000);
+    } catch (err) {
+      setGuestError(err instanceof Error ? err.message : 'Could not record guest score');
+    } finally {
+      setSubmittingGuest(false);
+    }
+  }, []);
 
   const handleGoogleSignIn = useCallback(async () => {
     setSigningIn(true);
@@ -555,17 +617,58 @@ export default function App() {
                       {game.moves} verified moves.
                     </p>
 
-                    {!user ? (
+                    {user ? (
+                      <div className="overlay-saved-note">
+                        <CheckCircle2 size={15} />
+                        <span>Run verified & synced to your global ranking</span>
+                      </div>
+                    ) : game.guestDisplayName ? (
+                      <div className="overlay-saved-note">
+                        <CheckCircle2 size={15} />
+                        <span>Recorded on leaderboard as {game.guestDisplayName}</span>
+                      </div>
+                    ) : (
                       <div className="overlay-signin-box">
-                        <p>Sign in with Google to publish this verified run to the global leaderboard.</p>
+                        <p>Record this server-verified run on the global leaderboard:</p>
+                        <form
+                          className="guest-submit-form"
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            handleSubmitGuest(guestNameDraft);
+                          }}
+                        >
+                          <input
+                            type="text"
+                            className="guest-input"
+                            value={guestNameDraft}
+                            onChange={(e) => setGuestNameDraft(e.target.value)}
+                            placeholder="Your name or initials"
+                            maxLength={24}
+                            disabled={submittingGuest}
+                          />
+                          <button
+                            type="submit"
+                            className="btn-guest-save"
+                            disabled={submittingGuest || guestNameDraft.trim().length < 2 || game.score <= 0}
+                          >
+                            <Send size={13} />
+                            <span>{submittingGuest ? 'Saving…' : 'Save'}</span>
+                          </button>
+                        </form>
+                        {guestError && <p className="auth-inline-error">{guestError}</p>}
+
+                        <div className="signin-divider">
+                          <span>or sign in for a persistent profile</span>
+                        </div>
+
                         <button
                           type="button"
-                          className="btn-google"
+                          className="btn-google btn-google-subtle"
                           onClick={handleGoogleSignIn}
                           disabled={signingIn}
                         >
-                          <LogIn size={15} />
-                          <span>{signingIn ? 'Signing in…' : 'Sign in with Google to Save'}</span>
+                          <LogIn size={14} />
+                          <span>{signingIn ? 'Signing in…' : 'Sign in with Google'}</span>
                         </button>
                         {needsStandaloneLink && (
                           <a
@@ -578,11 +681,6 @@ export default function App() {
                             <span>Open in Browser to Sign In</span>
                           </a>
                         )}
-                      </div>
-                    ) : (
-                      <div className="overlay-saved-note">
-                        <CheckCircle2 size={15} />
-                        <span>Run verified & synced to your global ranking</span>
                       </div>
                     )}
 
@@ -598,7 +696,7 @@ export default function App() {
             </div>
 
             <div className="controls-hint">
-              <span>Use arrow keys, WASD, or swipe on the board to fuse matching pigments.</span>
+              <span>Drag on the board to pull &amp; fuse pigments, or use arrow keys / WASD.</span>
               <span className="moves-count">{game?.moves ?? 0} moves</span>
             </div>
 
@@ -633,6 +731,14 @@ export default function App() {
             user={user}
             authLoading={authLoading}
             currentScore={game?.score ?? 0}
+            currentMoves={game?.moves ?? 0}
+            guestDisplayName={game?.guestDisplayName ?? null}
+            guestEntryId={game?.guestEntryId ?? null}
+            guestNameDraft={guestNameDraft}
+            onGuestNameDraftChange={setGuestNameDraft}
+            onSubmitGuest={handleSubmitGuest}
+            submittingGuest={submittingGuest}
+            guestError={guestError}
             onSignIn={handleGoogleSignIn}
             onSignOut={handleSignOut}
             signingIn={signingIn}

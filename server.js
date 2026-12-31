@@ -31,7 +31,47 @@ const GAMES_COL = 'games';
 const LEADERBOARD_COL = 'leaderboard';
 
 const app = express();
+app.set('trust proxy', 1);
 app.use(express.json({ limit: '16kb' }));
+
+// Sliding-window in-memory rate limiter keyed by SHA-256 hashed client IP
+const rateLimitBuckets = new Map();
+const MAX_RATE_BUCKETS = 5000;
+
+function getClientIpHash(req) {
+  const raw = req.ip || req.socket?.remoteAddress || 'unknown';
+  return crypto.createHash('sha256').update(String(raw)).digest('hex').slice(0, 24);
+}
+
+function checkRateLimit(bucketName, ipHash, maxHits, windowMs, minIntervalMs = 0) {
+  const now = Date.now();
+  const key = `${bucketName}:${ipHash}`;
+  let timestamps = rateLimitBuckets.get(key) || [];
+  timestamps = timestamps.filter((t) => now - t < windowMs);
+
+  if (minIntervalMs > 0 && timestamps.length > 0) {
+    const sinceLast = now - timestamps[timestamps.length - 1];
+    if (sinceLast < minIntervalMs) {
+      const retryAfterSec = Math.ceil((minIntervalMs - sinceLast) / 1000);
+      return { allowed: false, retryAfterSec, reason: 'cooldown' };
+    }
+  }
+
+  if (timestamps.length >= maxHits) {
+    const oldest = timestamps[0];
+    const retryAfterSec = Math.max(1, Math.ceil((windowMs - (now - oldest)) / 1000));
+    return { allowed: false, retryAfterSec, reason: 'window' };
+  }
+
+  timestamps.push(now);
+  if (rateLimitBuckets.size >= MAX_RATE_BUCKETS && !rateLimitBuckets.has(key)) {
+    // Evict oldest key to keep memory bounded
+    const firstKey = rateLimitBuckets.keys().next().value;
+    if (firstKey) rateLimitBuckets.delete(firstKey);
+  }
+  rateLimitBuckets.set(key, timestamps);
+  return { allowed: true, retryAfterSec: 0 };
+}
 
 function hashSecret(secret) {
   return crypto.createHash('sha256').update(String(secret)).digest('hex');
@@ -67,6 +107,16 @@ function sanitizeDisplayName(rawName, email) {
     .trim();
   const clean = candidate.slice(0, 32);
   return clean.length >= 1 ? clean : 'Player';
+}
+
+function sanitizeGuestName(rawName) {
+  if (typeof rawName !== 'string') return null;
+  const clean = rawName
+    .replace(/[\u0000-\u001F\u007F]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (clean.length < 2 || clean.length > 24) return null;
+  return clean;
 }
 
 function sanitizePhotoURL(url) {
@@ -166,6 +216,7 @@ async function syncLeaderboardForPlayer(decodedUser, gameId, gameData, increment
         won: Boolean(gameData.wonReached),
         gamesPlayed: nextGamesPlayed,
         gameId,
+        isGuest: false,
         achievedAt: now,
         updatedAt: now,
       });
@@ -177,11 +228,44 @@ async function syncLeaderboardForPlayer(decodedUser, gameId, gameData, increment
         displayName,
         photoURL,
         gamesPlayed: nextGamesPlayed,
+        isGuest: false,
         updatedAt: now,
       });
     }
 
     return { personalBestUpdated: false, bestScore: prevScore };
+  });
+}
+
+/**
+ * Sync a server-verified guest game's score to its dedicated leaderboard doc (`guest_<gameId>`).
+ * Never trusts client-supplied scores; always reads authoritative fields from `gameData`.
+ */
+async function syncGuestLeaderboard(gameId, gameData) {
+  if (!gameData.guestDisplayName || gameData.ownerId || gameData.score <= 0) {
+    return;
+  }
+  const guestEntryId = `guest_${gameId}`;
+  const ref = db.collection(LEADERBOARD_COL).doc(guestEntryId);
+  const now = new Date().toISOString();
+
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    const prev = snap.exists ? snap.data() : null;
+    tx.set(ref, {
+      uid: guestEntryId,
+      displayName: gameData.guestDisplayName,
+      photoURL: '',
+      score: gameData.score,
+      maxTile: gameData.maxTile,
+      moves: gameData.moves,
+      won: Boolean(gameData.wonReached),
+      gamesPlayed: 1,
+      gameId,
+      isGuest: true,
+      achievedAt: prev?.achievedAt || now,
+      updatedAt: now,
+    });
   });
 }
 
@@ -196,6 +280,8 @@ function serializeGameResponse(gameId, gameData, extra = {}) {
     status: gameData.status,
     wonReached: gameData.wonReached,
     claimed: Boolean(gameData.ownerId),
+    guestDisplayName: gameData.guestDisplayName || null,
+    guestEntryId: !gameData.ownerId && gameData.guestDisplayName ? `guest_${gameId}` : null,
     ...extra,
   };
 }
@@ -208,6 +294,15 @@ app.get('/api/health', (_req, res) => {
 // Start a new server-authoritative game session
 app.post('/api/games', async (req, res) => {
   try {
+    const ipHash = getClientIpHash(req);
+    const rl = checkRateLimit('createGame', ipHash, 30, 15 * 60 * 1000);
+    if (!rl.allowed) {
+      res.set('Retry-After', String(rl.retryAfterSec));
+      return res.status(429).json({
+        error: `Too many new games started. Please wait ${rl.retryAfterSec}s before starting another canvas.`,
+      });
+    }
+
     const decodedUser = await verifyOptionalAuth(req);
     const gameId = crypto.randomBytes(12).toString('hex');
     const gameSecret = crypto.randomBytes(24).toString('hex');
@@ -401,6 +496,8 @@ app.post('/api/games/:gameId/move', async (req, res) => {
       const sync = await syncLeaderboardForPlayer(decodedUser, gameId, txResult.gameData, false);
       personalBestUpdated = sync.personalBestUpdated;
       personalBest = sync.bestScore;
+    } else if (!decodedUser && txResult.changed && txResult.gameData.guestDisplayName && txResult.gameData.score > 0) {
+      await syncGuestLeaderboard(gameId, txResult.gameData);
     }
 
     res.json(
@@ -422,6 +519,95 @@ app.post('/api/games/:gameId/move', async (req, res) => {
   }
 });
 
+// Record a guest high score tied directly to this server-authoritative game (strictly rate-limited)
+app.post('/api/games/:gameId/submit-guest', async (req, res) => {
+  try {
+    const { gameId } = req.params;
+    if (!/^[a-f0-9]{24}$/.test(gameId)) {
+      return res.status(400).json({ error: 'Invalid gameId' });
+    }
+
+    const cleanName = sanitizeGuestName(req.body?.displayName);
+    if (!cleanName) {
+      return res.status(400).json({ error: 'Please enter a name between 2 and 24 characters.' });
+    }
+
+    const gameSecret = typeof req.headers['x-game-secret'] === 'string' ? req.headers['x-game-secret'] : '';
+    const ref = db.collection(GAMES_COL).doc(gameId);
+    const snap = await ref.get();
+    if (!snap.exists) {
+      return res.status(404).json({ error: 'Game session not found' });
+    }
+
+    const current = snap.data();
+    if (current.ownerId) {
+      return res.status(409).json({ error: 'This run is already linked to a signed-in Google account.' });
+    }
+    if (!gameSecret || !timingSafeEqualHex(hashSecret(gameSecret), current.secretHash)) {
+      return res.status(403).json({ error: 'Invalid game session secret' });
+    }
+    if ((current.score || 0) <= 0 || (current.moves || 0) < 2) {
+      return res.status(400).json({ error: 'Make at least 2 moves and score points before posting to the leaderboard.' });
+    }
+
+    const ipHash = getClientIpHash(req);
+    const isFirstSubmitForGame = !current.guestDisplayName;
+    if (isFirstSubmitForGame) {
+      // Strict anti-spam rate limit: max 5 new guest leaderboard entries per hour per IP, 30s cooldown
+      const rl = checkRateLimit('guestSubmit', ipHash, 5, 60 * 60 * 1000, 30 * 1000);
+      if (!rl.allowed) {
+        res.set('Retry-After', String(rl.retryAfterSec));
+        const msg =
+          rl.reason === 'cooldown'
+            ? `Please wait ${rl.retryAfterSec}s before recording another guest run.`
+            : `Guest leaderboard limit reached (5 runs/hour). Try again in ${Math.ceil(rl.retryAfterSec / 60)} min, or sign in with Google for unlimited updates.`;
+        return res.status(429).json({ error: msg });
+      }
+    } else {
+      const rlRename = checkRateLimit('guestRename', ipHash, 6, 10 * 60 * 1000);
+      if (!rlRename.allowed) {
+        res.set('Retry-After', String(rlRename.retryAfterSec));
+        return res.status(429).json({ error: `Too many name updates. Please wait ${rlRename.retryAfterSec}s.` });
+      }
+    }
+
+    const updatedGame = await db.runTransaction(async (tx) => {
+      const freshSnap = await tx.get(ref);
+      if (!freshSnap.exists) {
+        const err = new Error('Game session not found');
+        err.status = 404;
+        throw err;
+      }
+      const game = freshSnap.data();
+      if (game.ownerId) {
+        const err = new Error('This run is already linked to a signed-in Google account.');
+        err.status = 409;
+        throw err;
+      }
+      if (!timingSafeEqualHex(hashSecret(gameSecret), game.secretHash)) {
+        const err = new Error('Invalid game session secret');
+        err.status = 403;
+        throw err;
+      }
+      const updatedAt = new Date().toISOString();
+      const next = {
+        ...game,
+        guestDisplayName: cleanName,
+        updatedAt,
+      };
+      tx.update(ref, { guestDisplayName: cleanName, updatedAt });
+      return next;
+    });
+
+    await syncGuestLeaderboard(gameId, updatedGame);
+
+    res.json(serializeGameResponse(gameId, updatedGame));
+  } catch (err) {
+    console.error('POST /api/games/:gameId/submit-guest failed:', err);
+    res.status(err.status || 500).json({ error: err.message || 'Guest submission failed' });
+  }
+});
+
 // Claim an anonymous server-authoritative game after signing in with Google
 app.post('/api/games/:gameId/claim', async (req, res) => {
   try {
@@ -438,7 +624,7 @@ app.post('/api/games/:gameId/claim', async (req, res) => {
     const gameSecret = typeof req.headers['x-game-secret'] === 'string' ? req.headers['x-game-secret'] : '';
     const ref = db.collection(GAMES_COL).doc(gameId);
 
-    const { gameData, newlyClaimed } = await db.runTransaction(async (tx) => {
+    const { gameData, newlyClaimed, hadGuestEntry } = await db.runTransaction(async (tx) => {
       const snap = await tx.get(ref);
       if (!snap.exists) {
         const err = new Error('Game session not found');
@@ -453,7 +639,7 @@ app.post('/api/games/:gameId/claim', async (req, res) => {
           err.status = 403;
           throw err;
         }
-        return { gameData: game, newlyClaimed: false };
+        return { gameData: game, newlyClaimed: false, hadGuestEntry: false };
       }
 
       if (!gameSecret || !timingSafeEqualHex(hashSecret(gameSecret), game.secretHash)) {
@@ -466,13 +652,18 @@ app.post('/api/games/:gameId/claim', async (req, res) => {
       const updated = {
         ...game,
         ownerId: decodedUser.uid,
+        guestDisplayName: null,
         updatedAt,
       };
-      tx.update(ref, { ownerId: decodedUser.uid, updatedAt });
-      return { gameData: updated, newlyClaimed: true };
+      tx.update(ref, { ownerId: decodedUser.uid, guestDisplayName: null, updatedAt });
+      return { gameData: updated, newlyClaimed: true, hadGuestEntry: Boolean(game.guestDisplayName) };
     });
 
     const sync = await syncLeaderboardForPlayer(decodedUser, gameId, gameData, newlyClaimed);
+
+    if (hadGuestEntry) {
+      await db.collection(LEADERBOARD_COL).doc(`guest_${gameId}`).delete().catch(() => {});
+    }
 
     res.json(
       serializeGameResponse(gameId, gameData, {

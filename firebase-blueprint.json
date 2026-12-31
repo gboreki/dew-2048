@@ -45,6 +45,10 @@
           "description": "ID of the authoritative game session that produced this record",
           "maxLength": 64
         },
+        "isGuest": {
+          "type": "boolean",
+          "description": "True for rate-limited guest arcade submissions, false for Google Sign-In verified players"
+        },
         "achievedAt": {
           "type": "string",
           "description": "ISO 8601 timestamp when the personal best was set"

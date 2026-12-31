@@ -337,7 +337,12 @@ body::before {
   touch-action: none;
   user-select: none;
   overflow: hidden;
+  cursor: grab;
   transition: transform 0.14s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.dew-board-frame.is-dragging {
+  cursor: grabbing;
 }
 
 .dew-board-frame.nudge-left { transform: translateX(-5px); }
@@ -891,6 +896,113 @@ body::before {
   border-radius: 999px;
   background: var(--sage-accent);
   color: #ffffff;
+}
+
+.lb-guest-tag {
+  font-size: 0.62rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: rgba(138, 128, 112, 0.16);
+  color: var(--ink-secondary);
+}
+
+.guest-submit-form {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+}
+
+.guest-input {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 11px;
+  border-radius: 10px;
+  border: 1px solid rgba(138, 128, 112, 0.34);
+  background: #fffdf8;
+  color: var(--ink-primary);
+  font-family: inherit;
+  font-size: 0.84rem;
+  outline: none;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.guest-input:focus {
+  border-color: var(--sage-accent);
+  box-shadow: 0 0 0 3px rgba(76, 120, 89, 0.15);
+}
+
+.btn-guest-save {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 8px 13px;
+  border-radius: 10px;
+  border: none;
+  background: #304736;
+  color: #faf6ed;
+  font-family: inherit;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: transform 0.14s ease, opacity 0.16s ease;
+}
+
+.btn-guest-save:hover:not(:disabled) {
+  transform: translateY(-1px);
+  background: #25382a;
+}
+
+.btn-guest-save:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.guest-recorded-bar {
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--sage-soft);
+  color: #254a30;
+  font-size: 0.8rem;
+  line-height: 1.35;
+}
+
+.guest-recorded-info {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+}
+
+.guest-check-icon {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.signin-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.72rem;
+  color: var(--ink-muted);
+  margin: 2px 0;
+}
+
+.signin-divider::before,
+.signin-divider::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: rgba(138, 128, 112, 0.22);
+}
+
+.btn-google-subtle {
+  width: 100%;
+  padding: 7px 12px;
+  font-size: 0.8rem;
 }
 
 .lb-detail {

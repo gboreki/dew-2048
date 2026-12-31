@@ -1,7 +1,15 @@
 import React, { useEffect, useState } from 'react';
 import { collection, limit, onSnapshot, orderBy, query } from 'firebase/firestore';
 import type { User } from 'firebase/auth';
-import { Award, CheckCircle2, ExternalLink, LogIn, LogOut, Sparkles } from 'lucide-react';
+import {
+  Award,
+  CheckCircle2,
+  ExternalLink,
+  LogIn,
+  LogOut,
+  Send,
+  Sparkles,
+} from 'lucide-react';
 import {
   db,
   getStandaloneSignInUrl,
@@ -19,6 +27,7 @@ export interface LeaderboardEntry {
   moves: number;
   won: boolean;
   gamesPlayed: number;
+  isGuest?: boolean;
   achievedAt: string;
 }
 
@@ -26,6 +35,14 @@ interface LeaderboardPanelProps {
   user: User | null;
   authLoading: boolean;
   currentScore: number;
+  currentMoves: number;
+  guestDisplayName: string | null;
+  guestEntryId: string | null;
+  guestNameDraft: string;
+  onGuestNameDraftChange: (value: string) => void;
+  onSubmitGuest: (name: string) => Promise<void>;
+  submittingGuest: boolean;
+  guestError: string | null;
   onSignIn: () => void;
   onSignOut: () => void;
   signingIn: boolean;
@@ -37,6 +54,14 @@ export const LeaderboardPanel: React.FC<LeaderboardPanelProps> = ({
   user,
   authLoading,
   currentScore,
+  currentMoves,
+  guestDisplayName,
+  guestEntryId,
+  guestNameDraft,
+  onGuestNameDraftChange,
+  onSubmitGuest,
+  submittingGuest,
+  guestError,
   onSignIn,
   onSignOut,
   signingIn,
@@ -68,6 +93,7 @@ export const LeaderboardPanel: React.FC<LeaderboardPanelProps> = ({
             moves: Number(data.moves || 0),
             won: Boolean(data.won),
             gamesPlayed: Number(data.gamesPlayed || 1),
+            isGuest: Boolean(data.isGuest),
             achievedAt: String(data.achievedAt || ''),
           };
         });
@@ -87,6 +113,13 @@ export const LeaderboardPanel: React.FC<LeaderboardPanelProps> = ({
 
   const userRankIdx = user ? entries.findIndex((e) => e.uid === user.uid) : -1;
   const userEntry = userRankIdx >= 0 ? entries[userRankIdx] : null;
+  const canSubmitGuest = currentScore > 0 && currentMoves >= 2;
+
+  const handleGuestFormSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canSubmitGuest || submittingGuest) return;
+    onSubmitGuest(guestNameDraft);
+  };
 
   return (
     <aside className="leaderboard-card" aria-label="Global verified leaderboard">
@@ -104,7 +137,7 @@ export const LeaderboardPanel: React.FC<LeaderboardPanelProps> = ({
         </span>
       </div>
 
-      {/* Player identity / Sign-in bar */}
+      {/* Player identity / Guest score recording bar */}
       <div className="player-banner">
         {authLoading ? (
           <div className="player-banner-muted">Checking player session…</div>
@@ -144,19 +177,63 @@ export const LeaderboardPanel: React.FC<LeaderboardPanelProps> = ({
           </div>
         ) : (
           <div className="player-guest-cta">
-            <p className="player-guest-copy">
-              {currentScore > 0
-                ? `Sign in with Google to claim this verified ${currentScore.toLocaleString()}-pt run on the global board.`
-                : 'Play immediately — sign in with Google anytime to claim your verified high score.'}
-            </p>
+            {guestDisplayName ? (
+              <div className="guest-recorded-bar">
+                <div className="guest-recorded-info">
+                  <CheckCircle2 size={15} className="guest-check-icon" />
+                  <span>
+                    Posted as <strong>{guestDisplayName}</strong> · updates live as you score higher
+                  </span>
+                </div>
+              </div>
+            ) : (
+              <>
+                <p className="player-guest-copy">
+                  {canSubmitGuest
+                    ? `Record this server-verified ${currentScore.toLocaleString()}-pt run as a guest — no account needed:`
+                    : 'Play a couple moves, then enter a nickname to record your verified score as a guest.'}
+                </p>
+                <form className="guest-submit-form" onSubmit={handleGuestFormSubmit}>
+                  <input
+                    type="text"
+                    className="guest-input"
+                    value={guestNameDraft}
+                    onChange={(e) => onGuestNameDraftChange(e.target.value)}
+                    placeholder="Nickname (2–24 chars)"
+                    maxLength={24}
+                    aria-label="Guest nickname for leaderboard"
+                    disabled={submittingGuest}
+                  />
+                  <button
+                    type="submit"
+                    className="btn-guest-save"
+                    disabled={!canSubmitGuest || submittingGuest || guestNameDraft.trim().length < 2}
+                    title={
+                      !canSubmitGuest
+                        ? 'Score points first (at least 2 moves)'
+                        : 'Save verified guest score'
+                    }
+                  >
+                    <Send size={13} />
+                    <span>{submittingGuest ? 'Saving…' : 'Post'}</span>
+                  </button>
+                </form>
+                {guestError && <p className="auth-inline-error">{guestError}</p>}
+              </>
+            )}
+
+            <div className="signin-divider">
+              <span>or keep one persistent profile</span>
+            </div>
+
             <div className="signin-actions">
               <button
                 type="button"
-                className="btn-google"
+                className="btn-google btn-google-subtle"
                 onClick={onSignIn}
                 disabled={signingIn}
               >
-                <LogIn size={15} />
+                <LogIn size={14} />
                 <span>{signingIn ? 'Signing in…' : 'Sign in with Google'}</span>
               </button>
               {needsStandaloneLink && (
@@ -192,7 +269,9 @@ export const LeaderboardPanel: React.FC<LeaderboardPanelProps> = ({
           <ol className="leaderboard-list">
             {entries.map((entry, idx) => {
               const rank = idx + 1;
-              const isMe = user?.uid === entry.uid;
+              const isMe =
+                (user && user.uid === entry.uid) ||
+                (!user && Boolean(guestEntryId) && guestEntryId === entry.uid);
               const pigment = getPigment(entry.maxTile);
 
               return (
@@ -221,6 +300,7 @@ export const LeaderboardPanel: React.FC<LeaderboardPanelProps> = ({
                       <span className="lb-name">
                         {entry.displayName}
                         {isMe && <span className="lb-you-tag">You</span>}
+                        {entry.isGuest && <span className="lb-guest-tag">Guest</span>}
                       </span>
                       <span className="lb-detail">
                         {entry.moves} moves{entry.won ? ' · 2048✦' : ''}
