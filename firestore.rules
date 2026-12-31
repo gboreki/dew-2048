@@ -1,0 +1,39 @@
+rules_version = '2';
+
+// Assumed Data Model:
+// - Collection `leaderboard` (ID: `{uid}` = Firebase Auth UID)
+//   Fields: uid (string <= 128), displayName (string <= 40), photoURL (string <= 512, optional),
+//   score (int >= 0), maxTile (int >= 2), moves (int >= 0), won (bool), gamesPlayed (int >= 1),
+//   gameId (string <= 64), achievedAt (string), updatedAt (string).
+//   No PII (no email, phone, or private metadata) is stored in `leaderboard`.
+// - Collection `games` (ID: `{gameId}` = 24-char hex)
+//   Fields: ownerId (string|null), secretHash (string 64), tiles (list), nextTileId (int),
+//   score (int), maxTile (int), moves (int), status ('active'|'over'), wonReached (bool),
+//   createdAt (string), updatedAt (string).
+//
+// Access Matrix:
+// - `leaderboard/{uid}`:
+//     get, list: public (shared global leaderboard explicitly requested; contains zero PII).
+//     create, update, delete: server only (Firebase Admin SDK on Cloud Run after server-authoritative move & score validation).
+// - `games/{gameId}`:
+//     get, list, create, update, delete: server only (Firebase Admin SDK on Cloud Run; prevents tampering with boards, RNG, scores, or secretHash).
+// - All other paths: denied by default.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /leaderboard/{uid} {
+      // Publicly readable shared global leaderboard (PII-free); written exclusively by the authoritative backend.
+      allow get, list: if true;
+      allow create, update, delete: if false;
+    }
+
+    match /games/{gameId} {
+      // Authoritative game sessions are strictly server-owned via Firebase Admin SDK.
+      allow get, list, create, update, delete: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
