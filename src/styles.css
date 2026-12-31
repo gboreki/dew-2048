@@ -39,8 +39,10 @@ body {
 .atelier-page {
   position: relative;
   min-height: 100vh;
-  overflow-x: hidden;
-  padding: 24px 20px 44px;
+  min-height: 100dvh;
+  overflow-x: clip;
+  padding: max(18px, env(safe-area-inset-top)) max(18px, env(safe-area-inset-right))
+    max(32px, env(safe-area-inset-bottom)) max(18px, env(safe-area-inset-left));
   background-image:
     radial-gradient(640px 640px at 8% 4%, rgba(169, 204, 178, 0.28) 0%, rgba(235, 191, 141, 0.08) 48%, transparent 74%),
     radial-gradient(680px 680px at 94% 96%, rgba(235, 191, 141, 0.28) 0%, rgba(222, 141, 104, 0.08) 46%, transparent 72%);
@@ -53,6 +55,7 @@ body {
 .atelier-shell {
   position: relative;
   z-index: 1;
+  width: 100%;
   max-width: 980px;
   margin: 0 auto;
 }
@@ -62,8 +65,8 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 22px;
+  gap: 12px 16px;
+  margin-bottom: 18px;
   flex-wrap: wrap;
 }
 
@@ -216,32 +219,35 @@ body {
 /* Main two-column layout */
 .atelier-main {
   display: grid;
-  grid-template-columns: minmax(0, 470px) minmax(290px, 1fr);
-  gap: 28px;
+  grid-template-columns: minmax(0, 470px) minmax(0, 1fr);
+  gap: 24px;
   align-items: start;
 }
 
 .stage-column {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
+  min-width: 0;
 }
 
 /* Metrics Strip */
 .metrics-strip {
   display: grid;
-  grid-template-columns: 1fr 1fr 1.25fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.25fr);
   gap: 10px;
+  min-width: 0;
 }
 
 .metric-card {
   background: var(--paper-card);
   border: 1px solid rgba(138, 128, 112, 0.2);
   border-radius: var(--radius-md);
-  padding: 11px 14px;
+  padding: 10px 13px;
   display: flex;
   flex-direction: column;
   gap: 3px;
+  min-width: 0;
   box-shadow: 0 4px 12px rgba(64, 52, 34, 0.04);
   transition: border-color 0.25s ease, background-color 0.25s ease;
 }
@@ -261,7 +267,7 @@ body {
 
 .metric-value {
   font-family: 'JetBrains Mono', monospace;
-  font-size: 1.28rem;
+  font-size: 1.24rem;
   font-weight: 600;
   color: var(--ink-primary);
   font-variant-numeric: tabular-nums;
@@ -272,6 +278,7 @@ body {
   align-items: center;
   gap: 8px;
   margin-top: 3px;
+  min-width: 0;
 }
 
 .pigment-swatch {
@@ -292,11 +299,11 @@ body {
   text-overflow: ellipsis;
 }
 
-/* Watercolor Board Stage */
+/* Watercolor Board Stage — fits both width and viewport height cleanly */
 .board-stage-wrap {
   position: relative;
-  width: 100%;
-  max-width: 468px;
+  width: min(100%, 468px, max(280px, calc(100dvh - 255px)));
+  margin: 0 auto;
 }
 
 .dew-board-frame {
@@ -504,17 +511,26 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
-  padding: 10px 12px;
+  gap: 5px;
+  padding: 9px 10px;
   border-radius: var(--radius-md);
   background: var(--paper-card);
   border: 1px solid rgba(138, 128, 112, 0.18);
+  min-width: 0;
+  max-width: 100%;
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+
+.palette-rail::-webkit-scrollbar {
+  display: none;
 }
 
 .palette-bead {
   opacity: 0.36;
   transform: scale(0.92);
+  flex-shrink: 0;
   transition: opacity 0.25s ease, transform 0.25s ease;
 }
 
@@ -524,15 +540,15 @@ body {
 }
 
 .bead-dot {
-  width: 32px;
-  height: 32px;
+  width: 30px;
+  height: 30px;
   border-radius: 52% 48% 50% 50% / 48% 52% 48% 52%;
   border: 1.5px solid;
   display: flex;
   align-items: center;
   justify-content: center;
   font-family: 'Fraunces', Georgia, serif;
-  font-size: 0.72rem;
+  font-size: 0.7rem;
   font-weight: 700;
 }
 
@@ -545,6 +561,7 @@ body {
   overflow: hidden;
   display: flex;
   flex-direction: column;
+  min-width: 0;
 }
 
 .leaderboard-header {
@@ -1013,29 +1030,79 @@ body {
   to { opacity: 1; }
 }
 
-@media (max-width: 840px) {
+@media (hover: none) and (pointer: coarse) {
+  .guest-input {
+    font-size: 16px;
+  }
+}
+
+@media (max-width: 900px) {
   .atelier-main {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 20px;
   }
 
   .board-stage-wrap {
-    max-width: 480px;
+    width: min(100%, 468px, max(270px, calc(100dvh - 235px)));
     margin: 0 auto;
   }
 
   .atelier-page {
-    padding: 16px 14px 36px;
+    padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
+      max(28px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+  }
+
+  .atelier-header {
+    margin-bottom: 12px;
+  }
+
+  .brand-mark {
+    width: 38px;
+    height: 38px;
   }
 
   .brand-title {
-    font-size: 1.55rem;
+    font-size: 1.48rem;
   }
 
+  .brand-subtitle {
+    font-size: 0.8rem;
+  }
+}
+
+@media (max-width: 520px) {
   .metrics-strip {
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.15fr);
+    gap: 7px;
   }
 
-  .metric-pigment {
-    grid-column: 1 / -1;
+  .metric-card {
+    padding: 8px 10px;
+  }
+
+  .metric-value {
+    font-size: 1.05rem;
+  }
+
+  .metric-pigment-name {
+    font-size: 0.82rem;
+  }
+
+  .controls-hint {
+    font-size: 0.75rem;
+  }
+
+  .header-controls {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .btn-new-canvas {
+    padding: 8px 13px;
+    font-size: 0.82rem;
+  }
+
+  .board-stage-wrap {
+    width: min(100%, 430px, max(260px, calc(100dvh - 245px)));
   }
 }
